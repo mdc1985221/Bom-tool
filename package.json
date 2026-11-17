@@ -1,0 +1,7 @@
+{
+  "name": "bom-workbench-dev",
+  "private": true,
+  "description": "Optional browser tests; running the BOM tool only needs Python and openpyxl.",
+  "scripts": { "test:ui": "node ui_smoke.cjs" },
+  "devDependencies": { "playwright": "^1.56.1" }
+}
