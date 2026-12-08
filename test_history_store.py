@@ -14,6 +14,32 @@ def row(code='A', part='10uF', description='电容-0402-10uF-25V', n=5):
 
 
 class HistoryTests(unittest.TestCase):
+    def test_resistor_aliases_deduplicate_and_keep_footprint_sources(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def resistor(fp,code='A'):
+                return dict(code=code,part='10K',footprint=fp,description='电阻-10K±1%-0402',_row=5)
+            store.import_rows(folder,[resistor('SR0402')],'原写法.xlsx')
+            event=store.import_rows(folder,[resistor('0402R')],'另一写法.xlsx')
+            self.assertEqual((event['added'],event['duplicates']),(0,1))
+            self.assertEqual(store.info(folder)['count'],1)
+            sources=store.load(folder)['records'][0]['_sources']
+            self.assertEqual([s['footprint'] for s in sources],['SR0402','0402R'])
+            event=store.import_rows(folder,[resistor('R0402','B')],'冲突.xlsx')
+            self.assertEqual(event['changes'][0]['other_codes'],['A'])
+            self.assertEqual(store.info(folder)['conflicts'],1)
+
+    def test_existing_alias_records_merge_without_losing_provenance(self):
+        with tempfile.TemporaryDirectory() as folder:
+            originals=[dict(code='A',part='10K',footprint='SR0402',description='旧描述',_sources=[{'file':'一.xlsx'}]),
+                       dict(code='A',part='10K',footprint='R0402',description='第二描述',_sources=[{'file':'二.xlsx'}])]
+            store.write(folder,{'records':originals,'imports':[]})
+            self.assertEqual(store.info(folder)['count'],1)
+            store.import_rows(folder,[dict(code='A',part='10K',footprint='0402R',description='新描述')],'三.xlsx')
+            record=store.load(folder)['records'][0]
+            self.assertEqual([s['file'] for s in record['_sources']],['一.xlsx','二.xlsx','三.xlsx'])
+            self.assertEqual(record['_variants'][0]['description'],'第二描述')
+            self.assertEqual(record['_variants'][0]['footprint'],'R0402')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

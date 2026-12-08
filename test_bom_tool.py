@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 import openpyxl
-from bom_tool import Engine, scalar, filter_reason, merged, Result, read_table, export_file
+from bom_tool import Engine, scalar, filter_reason, merged, Result, read_table, export_file, footprint_key, compare
 
 ROOT=Path(__file__).resolve().parent
 TEMPLATE=ROOT/'builtin/template.xlsx'
@@ -14,6 +14,138 @@ def row(**kw):
     d.update(kw);return d
 
 class Tests(unittest.TestCase):
+    def test_explicit_rc_conflict_overrides_matching_code_description(self):
+        lib=[dict(code='OLD0402',description='电阻-10K±1%-0402-1/16W'),dict(code='NEW0201',description='电阻-10K±1%-0201-1/20W')]
+        source=row(code='OLD0402',description=lib[0]['description'],refs='R2,R13,R15',quantity=3,footprint='SR0201')
+        original=copy.deepcopy(source)
+        r=Engine(lib).check(source)
+        self.assertEqual(r.output['code'],'NEW0201');self.assertEqual(r.status,'已修正')
+        self.assertEqual(r.original,original)
+        self.assertIn('原料号不适用',r.library_status)
+        for library in (lib[:1],lib+[dict(code='OTHER0201',description=lib[1]['description'])]):
+            r=Engine(library).check(source)
+            self.assertEqual(r.output['code'],'NA')
+            self.assertEqual(r.output['description'],'NA')
+        bad_history=[dict(code='OLD0402',part='10K/1%',footprint='0201R')]
+        self.assertEqual(Engine(lib[:1],bad_history).check(source).output['code'],'NA')
+
+    def test_rc_value_tolerance_voltage_conflicts_cannot_preserve_wrong_identity(self):
+        cases=[('R1','20K/1%','SR0402','电阻-10K±1%-0402','电阻-20K±1%-0402'),
+               ('R7','0R','SR0402','电阻-22R±5%-0402-1/16W','电阻-0R±5%-0402-1/16W'),
+               ('R1','10K/1%','SR0402','电阻-10K±5%-0402','电阻-10K±1%-0402'),
+               ('C1','10uF/25V','SC0402','电容-10uF-6.3V-0402','电容-10uF-25V-0402')]
+        for ref,part,fp,wrong,correct in cases:
+            with self.subTest(part=part):
+                source=row(code='WRONG',description=wrong,refs=ref,part=part,footprint=fp)
+                self.assertEqual(Engine([dict(code='WRONG',description=wrong),dict(code='RIGHT',description=correct)]).check(source).output['code'],'RIGHT')
+                self.assertEqual(Engine([dict(code='WRONG',description=wrong)]).check(source).output['code'],'NA')
+
+    def test_standalone_nc_automatically_filtered_without_matching(self):
+        for part in ('22uF/NC','100nF/NC','NC/0.1uF','nc/10K','NC','ＮＣ／０．１ｕＦ','NC/10K | 20K/NC'):
+            with self.subTest(part=part):
+                source=row(part=part,refs='C21',footprint='SR0402',quantity=None)
+                r=Engine([]).check(source)
+                self.assertTrue(r.excluded);self.assertTrue(r.filter_confirmed);self.assertTrue(r.filter_auto)
+                self.assertEqual(r.original,source);self.assertEqual(r.output,source)
+                self.assertEqual(r.part_status,'NC不装，跳过参数核对')
+                self.assertEqual(merged([r]),[])
+
+    def test_nc_boundaries_and_mixed_rows_still_require_review(self):
+        for part in ('NCV1117','NC7WZ14','SN74LVC1G08','NCP1117','NC123','XNC','NOFIT','DNP','DNI'):
+            with self.subTest(part=part):
+                r=Engine([]).check(row(part=part))
+                self.assertFalse(r.filter_auto)
+                if part in ('NOFIT','DNP','DNI'):
+                    self.assertTrue(r.excluded);self.assertFalse(r.filter_confirmed)
+        for source in (row(part='NC/10K | 10K'),row(part='10K/NC',refs='R1,TP2'),row(part='TP',refs='TP1',footprint='TPC'),row(part='HOLE',refs='H1',footprint='HOLE3'),row(part='MARK',refs='FID1',footprint='FID')):
+            r=Engine([]).check(source)
+            self.assertTrue(r.excluded);self.assertFalse(r.filter_confirmed);self.assertFalse(r.filter_auto)
+
+    def test_restoring_nc_runs_normal_checks(self):
+        source=row(code='',description='',refs='C21',part='NC/100nF',footprint='SR0402')
+        engine=Engine([dict(code='CAP',description='电容-100nF-0402')])
+        self.assertTrue(engine.check(source).filter_auto)
+        restored=engine.check(source,auto_nc=False)
+        self.assertFalse(restored.filter_auto)
+        self.assertEqual(restored.part_status,'参数冲突')
+        self.assertEqual(restored.output['code'],'NA')
+
+    def test_resistor_alias_matching_and_cross_name_history(self):
+        for size in ('01005','0201','0402','0603','0805','1206','1210','1812','2010','2512'):
+            for alias in ('SR'+size,'R'+size,size+'R'):
+                with self.subTest(size=size,alias=alias):
+                    lib=[dict(code='A',description=f'电阻-10K±1%-{size}'),dict(code='B',description=f'电阻-10K±5%-{size}')]
+                    source=row(code='',description='',part='10K/1%',footprint=alias)
+                    result=Engine(lib).check(source)
+                    self.assertEqual(result.output['code'],'A')
+                    self.assertEqual(result.output['footprint'],alias)
+                    source['part']='10K'
+                    history=[dict(code='B',part='10K',footprint='SR'+size)]
+                    result=Engine(lib,history).check(source)
+                    self.assertEqual(result.output['code'],'B')
+                    self.assertIn('历史确认',result.resolution)
+
+    def test_resistor_alias_conflicts_and_boundaries(self):
+        lib=[dict(code='A',description='电阻-10K±1%-0402'),dict(code='B',description='电阻-10K±5%-0402')]
+        source=row(code='',description='',part='10K',footprint='0402R')
+        history=[dict(code='A',part='10K',footprint='SR0402'),dict(code='B',part='10K',footprint='R0402')]
+        self.assertEqual(Engine(lib,history).check(source).output['code'],'NA')
+        for value in ('SC0402','0402C','SR0402_SPECIAL','R0402_4PAD','SOT0402','0402','SR04020'):
+            self.assertNotEqual(footprint_key(value),footprint_key('SR0402'))
+        self.assertEqual(footprint_key(' ｓｒ０４０２ '),'r0402')
+        self.assertNotEqual(footprint_key('SR0603'),footprint_key('SR0402'))
+        c=row(refs='C1',part='100nF',footprint='0402R',description='')
+        bad,_=compare(c,'电容-100nF-0402')
+        self.assertTrue(any('类型冲突' in detail for detail in bad))
+        self.assertEqual(Engine([dict(code='CAP',description='电容-100nF-0402')]).check(c).output['code'],'NA')
+
+    def test_non_rc_identity_rule_needs_no_repeat_confirmation(self):
+        cases=[
+            ('DEMO-J-012','J3','a1251awr_12_f14ma','a1251awr-12-f2ma','白插座-单排12芯-1.25mm间距-卧式贴装'),
+            ('DEMO-U-485','U6','UM3085EESA_SOP8_RS485','SOP8EP-5x6-1_27','芯片-UM3085EESA - SOP8 - RS485接口转换芯片'),
+            ('DEMO-U-AUDIO','U7','TCS7191CB-MH-MSOP8-3W-D','TCS7191CB','芯片-TCS7191CB-MH-MSOP8-3W-D类音频功放'),
+            ('DEMO-U-DCDC','U18','RY9320-SOT23-6-2A/28V-500KHZ','SOT23-6','芯片-RY9320-SOT23-6-2A/28V-500KHZ-DCDC电源芯片'),
+            ('DEMO-X-32768','X1','32.768k-12.5PF/30PPM','OSC4_69X14-SM','晶体-32.768k-12.5PF/30PPM-四脚贴片-1.4X7(MC-146)'),
+            ('DEMO-X-24M','X2','24MHZ','HSX4-0302','晶体-24MHz--30ppm-20pF-四脚贴片-3.2X2.5'),
+        ]
+        for code,ref,part,footprint,desc in cases:
+            with self.subTest(ref=ref):
+                source=row(code=code,refs=ref,part=part,footprint=footprint,description=desc)
+                original=copy.deepcopy(source)
+                r=Engine([dict(code=code,description=desc)]).check(source)
+                self.assertEqual(r.status,'保留')
+                self.assertEqual(r.output['code'],code)
+                self.assertEqual(r.output['description'],desc)
+                self.assertEqual(r.original,original)
+                self.assertEqual(r.part_status,'按原料号规则通过')
+                self.assertNotIn('非阻容需人工确认',r.reason)
+                self.assertIn('无需重复确认',r.resolution)
+
+    def test_identity_rule_keeps_real_conflicts_pending(self):
+        desc='芯片-XM25QH256DXIQT-WSON8'
+        r=Engine([dict(code='FLASH',description=desc)]).check(row(code='FLASH',refs='U3',part='GD25Q128ESIGR',footprint='WSON8',description=desc))
+        self.assertEqual(r.output['code'],'FLASH')
+        self.assertEqual(r.status,'待确认')
+        self.assertEqual(r.part_status,'参数冲突')
+        self.assertIn('型号',r.reason)
+        r=Engine([dict(code='OLD',description='电阻-10K±1%-0402')]).check(row(part='20K/1%'))
+        self.assertEqual(r.output['code'],'NA')
+        self.assertEqual(r.status,'未匹配')
+        self.assertEqual(r.part_status,'参数冲突')
+        desc='连接器-12芯'
+        r=Engine([dict(code='J001',description=desc)]).check(row(code='J001',description=desc,refs='J3',part='CONN12',footprint='CONN12',quantity=2))
+        self.assertEqual(r.status,'待确认')
+        self.assertIn('用量异常',r.resolution)
+
+    def test_non_rc_identity_must_be_unique_and_description_must_agree(self):
+        source=row(code='J001',refs='J3',part='CONN12',footprint='CONN12',description='旧描述')
+        r=Engine([dict(code='J001',description='连接器-12芯')]).check(source)
+        self.assertEqual(r.status,'待确认')
+        self.assertNotEqual(r.part_status,'按原料号规则通过')
+        r=Engine([dict(code='J001',description='连接器-12芯'),dict(code='J001',description='连接器-14芯')]).check(source)
+        self.assertEqual(r.output['code'],'NA')
+        self.assertEqual(r.library_status,'料号重复冲突')
+
     def test_history_matching(self):
         lib=[dict(code='A',description='电容-0402-10uF-6.3V'),dict(code='B',description='电容-0402-10uF-25V')]
         source=row(code='',description='',refs='C1',part='10uF',footprint='SC0402')
@@ -119,8 +251,8 @@ class Tests(unittest.TestCase):
         self.assertIn('描述一致',r.library_status)
         self.assertEqual(r.part_status,'参数冲突')
         self.assertEqual(r.standard_part_status,'参数冲突')
-        self.assertEqual(r.output['code'],'A')
-        self.assertIn('保留原料号',r.resolution)
+        self.assertEqual(r.output['code'],'B')
+        self.assertIn('更换料号',r.resolution)
         r=Engine(lib).check(row(code='A',description='旧错误文字'))
         self.assertEqual(r.library_status,'描述不一致')
         self.assertEqual(r.output['description'],lib[0]['description'])

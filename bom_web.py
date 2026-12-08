@@ -9,6 +9,8 @@ import threading
 import webbrowser
 import shutil
 import history_store
+import library_store
+import export_saver
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -21,6 +23,7 @@ STATE={'paths':{},'results':[]}
 ASSETS=Path(getattr(sys,'_MEIPASS',Path(__file__).parent))
 CONFIG_DIR=Path(os.environ.get('BOM_CONFIG_DIR', str((Path(sys.executable).parent if getattr(sys,'frozen',False) else Path(__file__).parent)/'用户配置')))
 BUILTIN_NAMES={'library':'演示物料总表.xlsx','template':'通用生产BOM模板.xlsx'}
+HISTORY_IMPORT_LOCK=threading.RLock()
 
 def preferences():
     try:return json.loads((CONFIG_DIR/'settings.json').read_text(encoding='utf-8'))
@@ -73,8 +76,36 @@ def load_defaults():
         except Exception as e:warnings.append(kind+': '+str(e))
     return {**out,'warnings':warnings}
 
+def import_confirmed_history(rows, filename, master_rows=None):
+    with HISTORY_IMPORT_LOCK:
+        if not STATE.get('library') or 'library' not in STATE.get('paths',{}):
+            load_defaults()
+        if not STATE.get('library') or 'library' not in STATE.get('paths',{}):
+            raise ValueError('请先加载有效总表，再导入已确认BOM')
+        previous=history_store.load(CONFIG_DIR)
+        master_rows=rows if master_rows is None else master_rows
+        additions,report=library_store.supplement_plan(STATE['library'],master_rows)
+        report['mapping_skipped']=len(master_rows)-len(rows)
+        staged=None;updated=None
+        if additions:
+            staged=Path(TMP.name)/('library_'+secrets.token_hex(6)+'.xlsx')
+            library_store.append_to_workbook(STATE['paths']['library'],staged,additions)
+            updated=read_table(staged,('code','description'))
+        event=history_store.import_rows(CONFIG_DIR,rows,filename,library_report=report)
+        if staged:
+            try:
+                saved=remember('library',staged,'BOM标准物料总表_学习补充.xlsx')
+            except Exception:
+                history_store.write(CONFIG_DIR,previous)
+                raise
+            STATE['paths']['library']=saved;STATE['library']=updated
+        STATE['results']=[]
+        name=preferences().get('library',{}).get('name',BUILTIN_NAMES['library']+'（内置）')
+        return {**history_store.info(CONFIG_DIR),'event':event,'library':{'name':name,'count':len(STATE['library'])}}
+
+
 def public_result(r,i):
-    return {'id':i,'original':r.original,'output':r.output,'excluded':r.excluded,'filter_confirmed':r.filter_confirmed,'filter':r.filter,'status':r.status,'reason':r.reason,
+    return {'id':i,'original':r.original,'output':r.output,'excluded':r.excluded,'filter_confirmed':r.filter_confirmed,'filter_auto':r.filter_auto,'filter':r.filter,'status':r.status,'reason':r.reason,
             'library_status':r.library_status,'standard_description':r.standard_description,'part_status':r.part_status,'part_details':r.part_details,
             'standard_part_status':r.standard_part_status,'standard_part_details':r.standard_part_details,'resolution':r.resolution,
             'review_confirmed':r.review_confirmed,
@@ -135,6 +166,10 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/defaults':self.send(load_defaults());return
             if self.path=='/history-info':
                 self.send(history_store.info(CONFIG_DIR));return
+            if self.path=='/download-library':
+                if 'library' not in STATE.get('paths',{}):load_defaults()
+                if 'library' not in STATE.get('paths',{}):raise ValueError('请先加载总表')
+                self.send(Path(STATE['paths']['library']).read_bytes(),typ='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');return
             if self.path=='/clear-history':
                 history_store.clear(CONFIG_DIR);STATE['results']=[]
                 self.send({'count':0});return
@@ -149,17 +184,26 @@ class Handler(BaseHTTPRequestHandler):
             if self.path=='/export-preview':
                 if not STATE.get('last_export'):raise ValueError('请先生成导出文件')
                 self.send({'html':preview_html(**STATE['last_export'])});return
+            if self.path=='/save-export':
+                if not STATE.get('last_export'):raise ValueError('请先生成并预览Excel')
+                source=Path(STATE['last_export']['path'])
+                export_saver.validate(source)
+                name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',STATE.get('bom_name','BOM'))[:100]+'_处理完成.xlsx'
+                target=export_saver.choose_destination(name,source.parent)
+                if target is None:self.send({'cancelled':True,'backup':str(source)});return
+                self.send({**export_saver.save_copy(source,target),'backup':str(source)});return
             if self.path=='/upload':
                 kind=args['kind']
                 if kind not in ('bom','library','template','history'):raise ValueError('文件类型无效')
                 if not args['name'].lower().endswith('.xlsx'):raise ValueError('请使用.xlsx文件；旧版.xls请在Excel中另存为.xlsx')
                 path=Path(TMP.name)/(kind+'_'+secrets.token_hex(6)+'.xlsx');path.write_bytes(base64.b64decode(args['data'],validate=True))
                 if kind=='history':
-                    rows=read_table(path,('code','part','footprint'))
-                    rows=[d for d in rows if norm(d.get('code')) not in ('','na','n/a') and norm(d.get('part')) and norm(d.get('footprint')) and not __import__('bom_tool').filter_reason(d) and ' | ' not in str(d.get('part')) and ' | ' not in str(d.get('footprint'))]
-                    if not rows:raise ValueError('历史BOM没有有效的料号+Part+封装记录；合并后用 | 表示多个规格的行不学习')
-                    event=history_store.import_rows(CONFIG_DIR,rows,args['name']);STATE['results']=[]
-                    self.send({**history_store.info(CONFIG_DIR),'event':event});return
+                    try:raw=read_table(path,('code','description'))
+                    except ValueError:raw=read_table(path,('code','part','footprint'))
+                    master_rows=[d for d in raw if norm(d.get('code')) not in ('','na','n/a') and not __import__('bom_tool').filter_reason(d)]
+                    rows=[d for d in master_rows if norm(d.get('part')) and norm(d.get('footprint')) and ' | ' not in str(d.get('part')) and ' | ' not in str(d.get('footprint'))]
+                    if not master_rows:raise ValueError('已确认BOM没有有效料号；NA和过滤项不导入')
+                    self.send(import_confirmed_history(rows,args['name'],master_rows=master_rows));return
                 if kind=='template':
                     payload=template_payload(path)
                     STATE['paths'][kind]=remember(kind,path,args['name']);self.send(payload);return
@@ -195,7 +239,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(snapshot());return
                 r=STATE['results'][int(args['id'])]
                 if args['action']=='toggle':
-                    r.excluded=not r.excluded;r.filter_confirmed=False
+                    if r.excluded and r.filter_auto:
+                        restored=STATE['engine'].check(r.original,auto_nc=False)
+                        restored.excluded=False;restored.filter_confirmed=False
+                        if r.selection_made:
+                            STATE['engine'].select(restored,r.output['code'])
+                            restored.review_confirmed=r.review_confirmed
+                        STATE['results'][int(args['id'])]=restored
+                    else:r.excluded=not r.excluded;r.filter_confirmed=False
                 elif args['action']=='choose':
                     STATE['engine'].select(r,str(args['code']))
                 self.send(snapshot());return

@@ -32,8 +32,19 @@ def norm(v):
 def refs(v):
     return [x.upper() for x in re.split(r'[,，;；\s]+', text(v)) if x]
 
+PACKAGE_SIZES='01005|0201|0402|0603|0805|1206|1210|1812|2010|2512'
+
+def footprint_key(v):
+    """Only explicit resistor aliases are equivalent; special suffixes stay exact."""
+    value=norm(v)
+    m=re.fullmatch(r'(?:(?:sr|r)('+PACKAGE_SIZES+r')|('+PACKAGE_SIZES+r')r)',value)
+    return 'r'+(m[1] or m[2]) if m else value
+
+def resistor_footprint(v):
+    return bool(re.fullmatch(r'r('+PACKAGE_SIZES+r')',footprint_key(v)))
+
 def package(v):
-    m = re.search(r'(?<!\d)(01005|0201|0402|0603|0805|1206|1210|1812|2010|2512)(?!\d)', text(v))
+    m = re.search(r'(?<!\d)('+PACKAGE_SIZES+r')(?!\d)', norm(v))
     return m[1] if m else ''
 
 def scalar(v, kind):
@@ -71,6 +82,15 @@ def filter_reason(row):
     if any(re.fullmatch(r'(TP|TPC|HOLE|MARK|FID|MH)\d*',r) for r in refs(row.get('refs'))): reasons.append('测试/孔/标记位号（核对整行）')
     return '；'.join(reasons)
 
+def explicit_nc(row):
+    """Only a standalone NC on every Part variant can auto-confirm exclusion."""
+    import unicodedata
+    parts=unicodedata.normalize('NFKC',text(row.get('part'))).upper().split('|')
+    if not all(re.search(r'(?<![A-Z0-9])NC(?![A-Z0-9])',p) for p in parts):return False
+    rr=refs(row.get('refs'))
+    markers=[bool(re.fullmatch(r'(TP|TPC|HOLE|MARK|FID|MH)\d*',r)) for r in rr]
+    return not (any(markers) and not all(markers))
+
 def compare(row, desc):
     """Returns explicit conflicts and unverified required fields."""
     kind=kind_of(row)
@@ -85,6 +105,8 @@ def compare(row, desc):
         if b is None: missing.append(label+'描述缺失')
         elif not same(a,b): bad.append(f'{label}: Part={a:g} / 描述={b:g}')
     a=package(row.get('footprint')); b=package(desc)
+    if kind=='C' and resistor_footprint(row.get('footprint')):
+        bad.append('封装类型冲突：电容位号使用了电阻封装')
     if not a or not b: missing.append('封装未确认')
     elif a!=b: bad.append(f'封装: {a} / {b}')
     return bad,missing
@@ -127,6 +149,7 @@ class Result:
     reason: str = ''
     candidates: list = field(default_factory=list)
     filter_confirmed: bool = False
+    filter_auto: bool = False
     review_confirmed: bool = False
     library_status: str = ''
     standard_description: str = ''
@@ -144,7 +167,7 @@ class Engine:
         self.library=library;self.codes=defaultdict(list);self.rc=defaultdict(list)
         self.history=defaultdict(set)
         for d in history or []:
-            key=(norm(d.get('part')),norm(d.get('footprint')))
+            key=(norm(d.get('part')),footprint_key(d.get('footprint')))
             if all(key) and norm(d.get('code')) not in ('','na','n/a'):
                 self.history[key].add(norm(d['code']))
         for d in library:
@@ -214,9 +237,18 @@ class Engine:
         items=sorted(found.values(),key=lambda d:(-d['score'],d['code']))
         return {'items':items[:limit],'total':len(items)}
 
-    def check(self,row):
+    def check(self,row,auto_nc=True):
         out=copy.deepcopy(row); reason=filter_reason(row)
         res=Result(copy.deepcopy(row),out,bool(reason),reason)
+        if auto_nc and explicit_nc(row):
+            res.excluded=True;res.filter_confirmed=True;res.filter_auto=True
+            res.filter='Part明确标记NC（不装），规则自动确认过滤'
+            res.status='自动过滤'
+            res.library_status='NC不装，不参与核对'
+            res.part_status=res.standard_part_status='NC不装，跳过参数核对'
+            res.resolution='独立NC标记自动过滤，无需重复确认；可剔除过滤恢复'
+            res.reason='不参与生产BOM合并，保留原始值及过滤记录'
+            return res
         known=self.codes.get(norm(row.get('code')),[])
         descs={norm(d.get('description')) for d in known}
         res.standard_description='\n'.join(dict.fromkeys(text(d.get('description')) for d in known))
@@ -237,6 +269,15 @@ class Engine:
         elif not known:audit.append('原料号未收录')
         elif norm(row.get('description')) not in descs:audit.append('原料号与描述不一致')
         kind=kind_of(row)
+        # Missing a non-RC parser is not a material conflict. Still surface a
+        # semiconductor model that explicitly contradicts the standard text.
+        identity_model_conflict=False
+        if not kind and len(descs)==1 and known:
+            declared=re.match(r'^(?:芯片|三极管|P-MOS管|N-MOS管|MOS管)-([A-Za-z0-9]+)',text(known[0].get('description')))
+            compact_part=re.sub(r'[^a-z0-9]','',norm(row.get('part')))
+            if declared and compact_part:
+                compact_model=re.sub(r'[^a-z0-9]','',norm(declared[1]))
+                identity_model_conflict=not (compact_part in compact_model or compact_model in compact_part)
         candidates=[]
         if kind:
             value=scalar(row.get('part'),kind);p=package(row.get('footprint'))
@@ -249,7 +290,7 @@ class Engine:
         else:
             # Only exact model token plus exact full footprint can resolve non-RC.
             for d in self.library:
-                if norm(row.get('part')) and norm(row.get('part'))==norm(d.get('part')) and norm(row.get('footprint')) and norm(row.get('footprint'))==norm(d.get('footprint')):
+                if norm(row.get('part')) and norm(row.get('part'))==norm(d.get('part')) and norm(row.get('footprint')) and footprint_key(row.get('footprint'))==footprint_key(d.get('footprint')):
                     model=re.sub(r'[^a-z0-9]','',norm(row.get('part')))
                     descmodel=re.sub(r'[^a-z0-9]','',norm(d.get('description')))
                     # Exact master Part+footprint is usable without a verbose
@@ -285,10 +326,18 @@ class Engine:
             if not explicit_conflict:
                 chosen=standard;retained_unverified=True
             else:audit.append('型号与总表描述明确不一致，不能保留原料号')
-        original_identity_matches=bool(len(descs)==1 and known and next(iter(descs)) and norm(row.get('description')) in descs)
+        identity_text_matches=bool(len(descs)==1 and known and next(iter(descs)) and norm(row.get('description')) in descs)
+        # Part + PCB footprint are authoritative for explicit RC specifications.
+        # Agreement between a wrong code and its own description cannot override
+        # a known package/value/tolerance/voltage contradiction.
+        rc_identity_conflicts=compare(row,known[0].get('description'))[0] if kind and identity_text_matches else []
+        original_identity_matches=identity_text_matches and not rc_identity_conflicts
+        if rc_identity_conflicts:
+            res.library_status='描述一致，但Part/封装冲突，原料号不适用'
+            audit.append('原料号描述虽一致，但与Part/封装存在明确冲突，不保留该料号')
         if original_identity_matches:
             chosen=known[0];current=chosen;retained_unverified=False
-        history_codes=self.history.get((norm(row.get('part')),norm(row.get('footprint'))),set())
+        history_codes=self.history.get((norm(row.get('part')),footprint_key(row.get('footprint'))),set())
         history_used=False
         if not original_identity_matches and not current and history_codes:
             history_items=[d for code in history_codes for d in self.codes.get(code,[]) if len({norm(x.get('description')) for x in self.codes[code]})==1]
@@ -317,12 +366,28 @@ class Engine:
             if original_identity_matches:
                 res.library_status='原料号核对通过（描述一致）'
                 res.resolution='BOM原料号与总表描述一致，保留原料号；Part/封装差异仅提示，不自动换料或填NA'
-                if res.part_details:
+                if original_bad or identity_model_conflict:
                     res.status='待确认'
                     audit.append('原料号核对通过；参数差异单独提示，未改动原料号')
+                    if identity_model_conflict:
+                        detail='Part型号与总表描述明确不一致，保留原料号并提示核对'
+                        res.part_status=res.standard_part_status='参数冲突'
+                        res.part_details=[detail];res.standard_part_details=[detail]
+                        audit.append(detail)
+                elif not kind:
+                    res.part_status=res.standard_part_status='按原料号规则通过'
+                    detail='原料号与唯一标准描述一致，自动保留；非阻容规格未逐项解析，无需重复确认'
+                    res.part_details=[detail];res.standard_part_details=[detail]
+                    res.resolution='原料号及描述已按总表规则核对通过，自动保留，无需重复确认'
+                    if any(message.startswith('用量') for message in audit):
+                        res.status='待确认'
+                        res.resolution+='；用量异常仍需核查'
+                elif res.part_details:
+                    res.status='待确认'
+                    audit.append('原料号核对通过；部分阻容参数未验证')
             elif history_used:
                 res.status='已修正'
-                res.resolution='历史确认BOM的Part+完整封装精确命中，料号经当前总表验证，采用当前标准描述'
+                res.resolution='历史确认BOM的Part+封装命中（按已定义的封装别名规则），料号经当前总表验证，采用当前标准描述'
                 audit.append('采用历史确认映射；历史依据不代表总表未提供的规格已验证')
         else:
             out['code']='NA';out['description']='NA'
@@ -331,7 +396,7 @@ class Engine:
             res.resolution=f'总表有{len(res.candidates)}个候选，无法唯一确定，料号与描述填NA' if res.candidates else '总表未找到可靠匹配，料号与描述填NA'
             audit.append(f'匹配到{len(res.candidates)}个候选；未自动选料' if res.candidates else '无可靠匹配，料号和描述填写NA')
         bad,missing=compare(row,row.get('description'))
-        audit+=bad+missing
+        audit+=bad+([] if original_identity_matches and not kind and not identity_model_conflict else missing)
         if kind:audit.append('仅校验主值/封装及Part明确给出的精度、耐压；功率/介质未验证')
         res.reason='；'.join(audit)
         return res
