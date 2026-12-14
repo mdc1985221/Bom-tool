@@ -2,7 +2,7 @@
 import copy
 from collections import defaultdict
 import openpyxl
-from bom_tool import FIELDS, norm, text
+from bom_tool import FIELDS, norm, text, spec_variants
 
 
 def supplement_plan(library, incoming):
@@ -27,8 +27,8 @@ def supplement_plan(library, incoming):
         else:
             item=next({k:text(d.get(k)) for k in ('code','description','type','part','footprint')} for d in entries if norm(d.get('description')) in valid_descriptions)
             for key in ('part','footprint','type'):
-                values=list(dict.fromkeys(text(d.get(key)) for d in entries if text(d.get(key))))
-                item[key]=' | '.join(values)
+                values=list(dict.fromkeys(v for d in entries for v in spec_variants(d.get(key))))
+                item[key]=' / '.join(values)
             additions.append(item);report['added']+=1;result='已加入总表'
         report['changes'].append({**item,'result':result,'master_descriptions':sorted(existing.get(code,[])),
                                   'import_descriptions':list(dict.fromkeys(text(d.get('description')) for d in entries))})

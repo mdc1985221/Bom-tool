@@ -15,7 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from bom_tool import Engine, read_table, template_info, export_file, merged, compare, norm, FIELDS, LABELS
+from bom_tool import Engine, read_table, template_info, export_file, merged, compare, norm, spec_variants, output_sheet_name, FIELDS, LABELS
 
 TOKEN=secrets.token_urlsafe(32)
 TMP=TemporaryDirectory(prefix='bom_workbench_')
@@ -201,7 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                     try:raw=read_table(path,('code','description'))
                     except ValueError:raw=read_table(path,('code','part','footprint'))
                     master_rows=[d for d in raw if norm(d.get('code')) not in ('','na','n/a') and not __import__('bom_tool').filter_reason(d)]
-                    rows=[d for d in master_rows if norm(d.get('part')) and norm(d.get('footprint')) and ' | ' not in str(d.get('part')) and ' | ' not in str(d.get('footprint'))]
+                    rows=[d for d in master_rows if norm(d.get('part')) and norm(d.get('footprint')) and len(spec_variants(d.get('part')))==1 and len(spec_variants(d.get('footprint')))==1]
                     if not master_rows:raise ValueError('已确认BOM没有有效料号；NA和过滤项不导入')
                     self.send(import_confirmed_history(rows,args['name'],master_rows=master_rows));return
                 if kind=='template':
@@ -275,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                 name=re.sub(r'[<>:"/\\|?*\x00-\x1f]','_',STATE.get('bom_name','BOM'))[:100]
                 saved=folder/(name+'_处理完成_'+datetime.now().strftime('%Y%m%d_%H%M%S_%f')+'.xlsx')
                 shutil.copyfile(out,saved)
-                STATE['last_export']={'path':str(saved),'sheet':args['sheet'],'mapping':mapping,'first':start}
+                STATE['last_export']={'path':str(saved),'sheet':output_sheet_name(args['sheet'],args.get('product')),'mapping':mapping,'first':start}
                 self.send(out.read_bytes(),typ='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',saved_path=saved.resolve());return
             self.send({'error':'unknown action'},404)
         except Exception as e:self.send({'error':str(e)},400)

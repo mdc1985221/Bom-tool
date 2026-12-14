@@ -87,7 +87,7 @@ class LibraryLearningTests(unittest.TestCase):
         out=bom_web.import_confirmed_history([first,second],'多规格.xlsx')
         self.assertEqual(out['event']['library']['added'],1)
         self.assertEqual(history_store.info(self.folder)['count'],2)
-        self.assertEqual(bom_web.STATE['library'][-1]['footprint'],'CONN12 | CONN12_B')
+        self.assertEqual(bom_web.STATE['library'][-1]['footprint'],'CONN12 / CONN12_B')
 
     def test_literal_text_and_leading_zero_code(self):
         out=bom_web.import_confirmed_history([material('000123','=literal description')],'文本.xlsx')

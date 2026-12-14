@@ -29,6 +29,17 @@ def norm(v):
     import unicodedata
     return re.sub(r'\s+', '', unicodedata.normalize('NFKC', text(v))).lower()
 
+def spec_variants(v):
+    # Accept legacy delimiters and compact RC alternatives. A slash before
+    # voltage/tolerance (10uF/25V, 10K/1%) remains part of one specification.
+    parts=[s.strip() for s in re.split(r'\s*\|\s*|\s+/\s+',text(v)) if s.strip()]
+    out=[]
+    for part in parts:
+        # NC/10K is a single non-populated specification, not two variants.
+        if re.search(r'(?<![a-z0-9])nc(?![a-z0-9])',part,re.I):out.append(part)
+        else:out.extend(s.strip() for s in re.split(r'/(?=\s*\d+(?:\.\d+)?(?:uf|nf|pf|ohm|kohm|mohm|[rkm])(?:\b|_))',part,flags=re.I) if s.strip())
+    return out
+
 def refs(v):
     return [x.upper() for x in re.split(r'[,，;；\s]+', text(v)) if x]
 
@@ -47,6 +58,15 @@ def package(v):
     m = re.search(r'(?<!\d)('+PACKAGE_SIZES+r')(?!\d)', norm(v))
     return m[1] if m else ''
 
+def fpc_specs(v):
+    """Extract explicit pin count/pitch only; suffixes are not orientation proof."""
+    s=norm(v)
+    if 'fpc' not in s:return None
+    pins=re.findall(r'(?<![a-z0-9.])(\d+)(?:pins?|p)(?![a-z0-9])',s)
+    pitches=re.findall(r'(?<![a-z0-9.])(0[._]\d+)(?:mm|s|p)?(?![a-z0-9])',s)
+    if len(set(pins))!=1 or len(set(pitches))!=1:return None
+    return int(pins[0]),float(pitches[0].replace('_','.'))
+
 def scalar(v, kind):
     import unicodedata
     s = unicodedata.normalize('NFKC',text(v)).lower().replace('µ','u').replace('μ','u').replace('ω','ohm')
@@ -56,6 +76,9 @@ def scalar(v, kind):
         m = re.search(r'(?<![a-z0-9.])(\d+)(['+units[kind]+r'])(\d+)(?:f|ohm)?(?![a-z0-9])',s)
         if m: return float(m[1]+'.'+m[3])*factors[kind].get(m[2],1)
     if kind=='V':
+        # ORCAD decimal voltage notation: ..._02_6_3V means 6.3 V.
+        # Restrict the fractional part to one digit so ..._02_25V stays 25 V.
+        s=re.sub(r'(?<![a-z0-9.])(\d+)_([0-9])(?=\s*(?:kv|mv|v)(?![a-z0-9]))',r'\1.\2',s)
         m=re.search(r'(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(kv|mv|v)(?![a-z0-9])',s)
         return float(m[1])*{'kv':1000,'mv':.001,'v':1}[m[2]] if m else None
     u = {'R':r'kohm|mohm|ohm|r|k|m', 'C':r'uf|nf|pf|u|n|p', '%':'%'}[kind]
@@ -85,7 +108,8 @@ def filter_reason(row):
 def explicit_nc(row):
     """Only a standalone NC on every Part variant can auto-confirm exclusion."""
     import unicodedata
-    parts=unicodedata.normalize('NFKC',text(row.get('part'))).upper().split('|')
+    parts=spec_variants(unicodedata.normalize('NFKC',text(row.get('part'))).upper())
+    if not parts:return False
     if not all(re.search(r'(?<![A-Z0-9])NC(?![A-Z0-9])',p) for p in parts):return False
     rr=refs(row.get('refs'))
     markers=[bool(re.fullmatch(r'(TP|TPC|HOLE|MARK|FID|MH)\d*',r)) for r in rr]
@@ -166,10 +190,13 @@ class Engine:
     def __init__(self, library, history=None):
         self.library=library;self.codes=defaultdict(list);self.rc=defaultdict(list)
         self.history=defaultdict(set)
+        self.fpc_history=defaultdict(set)
         for d in history or []:
             key=(norm(d.get('part')),footprint_key(d.get('footprint')))
             if all(key) and norm(d.get('code')) not in ('','na','n/a'):
                 self.history[key].add(norm(d['code']))
+                specs=fpc_specs(d.get('part'))
+                if specs:self.fpc_history[(specs,footprint_key(d.get('footprint')))].add(norm(d['code']))
         for d in library:
             code=norm(d.get('code'))
             if not code or code in ('na','n/a'): continue
@@ -390,10 +417,22 @@ class Engine:
                 res.resolution='历史确认BOM的Part+封装命中（按已定义的封装别名规则），料号经当前总表验证，采用当前标准描述'
                 audit.append('采用历史确认映射；历史依据不代表总表未提供的规格已验证')
         else:
+            # Different FPC Part names may describe the same pin count/pitch,
+            # but do not establish latch/contact direction. Recommend only.
+            specs=fpc_specs(row.get('part'))
+            suggested=self.fpc_history.get((specs,footprint_key(row.get('footprint'))),set()) if specs else set()
+            for code in sorted(suggested):
+                items=self.codes.get(code,[])
+                if items and len({norm(d.get('description')) for d in items})==1:
+                    d=items[0]
+                    if fpc_specs(d.get('description'))!=specs:continue
+                    if norm(d['code']) not in {norm(x['code']) for x in res.candidates}:res.candidates.append(d)
             out['code']='NA';out['description']='NA'
             if not text(out.get('type')):out['type']='NA'
             res.status='待确认' if res.candidates else '未匹配'
             res.resolution=f'总表有{len(res.candidates)}个候选，无法唯一确定，料号与描述填NA' if res.candidates else '总表未找到可靠匹配，料号与描述填NA'
+            if suggested and res.candidates:
+                res.resolution='历史FPC针数、间距及完整封装一致，Part写法不同；已推荐候选，请确认翻盖/接触方向后选料'
             audit.append(f'匹配到{len(res.candidates)}个候选；未自动选料' if res.candidates else '无可靠匹配，料号和描述填写NA')
         bad,missing=compare(row,row.get('description'))
         audit+=bad+([] if original_identity_matches and not kind and not identity_model_conflict else missing)
@@ -422,10 +461,14 @@ def merged(results):
             if norm(old.get('description'))!=norm(d.get('description')):raise ValueError('同料号描述冲突，不允许合并')
             old['quantity']+=q;old['refs']+=rr
             for f in ('part','footprint'):
-                vals=text(old.get(f)).split(' | ')
-                if text(d.get(f)) not in vals:old[f]=' | '.join(vals+[text(d.get(f))])
+                vals=spec_variants(old.get(f))
+                for value in spec_variants(d.get(f)):
+                    if value not in vals:vals.append(value)
+                old[f]=re.sub(r'\s*/\s*','/','/'.join(vals))
         else:
-            d['quantity']=q;d['refs']=rr;groups[key]=d
+            d['quantity']=q;d['refs']=rr
+            for f in ('part','footprint'):d[f]=re.sub(r'\s*/\s*','/','/'.join(dict.fromkeys(spec_variants(d.get(f)))))
+            groups[key]=d
     for n,d in enumerate(groups.values(),1):
         d['item']=n;d['refs']=','.join(sorted(d['refs'],key=lambda x:[int(t) if t.isdigit() else t for t in re.split(r'(\d+)',x)]))
         report.append(d)
@@ -436,12 +479,21 @@ def template_info(path):
     info={s.title:[[text(c.value) for c in row] for row in s.iter_rows(max_row=min(s.max_row,40))] for s in w}
     w.close();return info
 
+def output_sheet_name(sheet,product=None):
+    name=text((product or {}).get('board')) or sheet
+    if len(name)>31 or re.search(r'[\\/*?:\[\]\x00-\x1f]',name) or name.startswith("'") or name.endswith("'"):
+        raise ValueError('PCB名称用于工作表标签，请限制为31字符，且不能包含 \\ / * ? : [ ] 或首尾单引号')
+    if name.casefold() in ('处理记录','过滤记录','history'):
+        raise ValueError('PCB名称与保留工作表名称冲突，请修改PCB名称')
+    return name
+
 def export_file(path,template,sheet,header,mapping,results,start=None,product=None):
     """Native template round-trip: preserve styles/merged headers/print setup."""
     data=merged(results)
     w=openpyxl.load_workbook(template);s=w[sheet]
     for other in list(w):
         if other != s:w.remove(other)
+    s.title=output_sheet_name(sheet,product)
     first=start or header+1; width=s.max_column; old_last=s.max_row
     styles=[copy.copy(s.cell(first,c)._style) for c in range(1,width+1)]
     height=s.row_dimensions[first].height
@@ -477,8 +529,15 @@ def export_file(path,template,sheet,header,mapping,results,start=None,product=No
                 align=copy.copy(cell.alignment);align.wrap_text=True;cell.alignment=align
             lines=max(lines,needed)
         s.row_dimensions[i].height=min(409,max(height or 20,lines*15+6))
-    s.auto_filter.ref=f'A{header}:{openpyxl.utils.get_column_letter(width)}{max(header,first+len(data)-1)}'
-    s.print_area=f'A1:{openpyxl.utils.get_column_letter(width)}{max(header,first+len(data)-1)}'
+    last=max(first-1,first+len(data)-1)
+    # Clearing values leaves template borders/fills and explicit row heights.
+    # Remove the unused data rows themselves, including dimension-only rows.
+    tail=max(s.max_row,max(s.row_dimensions,default=last))
+    if tail>last:s.delete_rows(last+1,tail-last)
+    for rn in list(s.row_dimensions):
+        if rn>last:del s.row_dimensions[rn]
+    s.auto_filter.ref=f'A{header}:{openpyxl.utils.get_column_letter(width)}{last}'
+    s.print_area=f'A1:{openpyxl.utils.get_column_letter(width)}{last}'
     for title, headers, records in [
         ('处理记录',['源行','原料号','原描述','新料号','新描述','位号','状态','原因','总表核对结果','总表标准描述','Part与原描述核对','冲突或未验证项','Part与标准描述核对','标准描述核对详情','候选数','最终选料依据','当前选料核对','当前选料问题','人工核对已确认'],
          [[r.original.get('_row'),r.original.get('code'),r.original.get('description'),r.output.get('code'),r.output.get('description'),r.original.get('refs'),r.status,r.reason,r.library_status,r.standard_description,r.part_status,'；'.join(r.part_details),r.standard_part_status,'；'.join(r.standard_part_details),len(r.candidates),r.resolution,r.selected_part_status if r.selection_made else r.standard_part_status,'；'.join(r.selected_part_details if r.selection_made else r.standard_part_details),'是' if r.review_confirmed else '否'] for r in results if not r.excluded]),

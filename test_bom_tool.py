@@ -14,6 +14,93 @@ def row(**kw):
     d.update(kw);return d
 
 class Tests(unittest.TestCase):
+    def test_export_removes_unused_template_rows_and_slash_spaces(self):
+        from bom_tool import spec_variants
+        with tempfile.TemporaryDirectory() as tmp:
+            template=Path(tmp)/'template.xlsx';dest=Path(tmp)/'out.xlsx'
+            w=openpyxl.Workbook();s=w.active;s.title='PCB'
+            s.append(['BOM名称']);s.append(['序号','料号','描述','用量','位号','Part','封装'])
+            s['C3']='PCBA';s['C4']='PCB';s.merge_cells('C1:F1')
+            for rn in range(5,76):
+                s.row_dimensions[rn].height=27
+                for col in range(1,8):s.cell(rn,col).fill=openpyxl.styles.PatternFill('solid',fgColor='EEEEEE')
+            s.merge_cells('F74:G75');s.row_dimensions[100].height=30
+            w.save(template);w.close()
+            records=[Result(row(),row(code='CAP',part='100nF',refs='C1')),Result(row(),row(code='CAP',part='0.1uF_5%_01_6.3V',refs='C2'))]
+            mapping=dict(item=1,code=2,description=3,quantity=4,refs=5,part=6,footprint=7)
+            export_file(dest,template,'PCB',2,mapping,records,start=5)
+            w=openpyxl.load_workbook(dest);s=w['PCB']
+            self.assertEqual(s.max_row,5)
+            self.assertTrue(all(rn<=5 for rn in s.row_dimensions))
+            self.assertEqual(s['F5'].value,'100nF/0.1uF_5%_01_6.3V')
+            self.assertEqual(s.auto_filter.ref,'A2:G5');self.assertIn('G$5',str(s.print_area))
+            self.assertEqual(str(s.merged_cells),'C1:F1');w.close()
+            export_file(dest,template,'PCB',2,mapping,[],start=5)
+            w=openpyxl.load_workbook(dest);self.assertEqual(w['PCB'].max_row,4);self.assertEqual(w['PCB']['C4'].value,'PCB');w.close()
+        self.assertEqual(spec_variants('100nF/0.1uF_5%_01_6.3V'),['100nF','0.1uF_5%_01_6.3V'])
+        self.assertEqual(spec_variants('10uF/25V'),['10uF/25V'])
+        self.assertEqual(spec_variants('10K/1%'),['10K/1%'])
+        r=Result(row(),row(part='10K / 1%',footprint='SR0402 / R0402'))
+        self.assertEqual(merged([r])[0]['part'],'10K/1%')
+        self.assertEqual(merged([r])[0]['footprint'],'SR0402/R0402')
+
+
+    def test_fpc_history_variant_recommends_without_assuming_contact_direction(self):
+        lib=[dict(code='FPC45',description='FPC座-45P-间距0.5mm-翻盖-立式贴装')]
+        history=[dict(code='FPC45',part='FPC-0.5-45pin',footprint='FPC-0_5-45PIN')]
+        source=row(code='',description='',part='FPC-45PIN-F-0_5S',footprint='fpc-0_5-45pin',refs='J13')
+        r=Engine(lib,history).check(source)
+        self.assertEqual(r.output['code'],'NA')
+        self.assertEqual([d['code'] for d in r.candidates],['FPC45'])
+        self.assertIn('接触方向',r.resolution)
+        Engine(lib,history).select(r,'FPC45')
+        self.assertEqual(r.output['description'],lib[0]['description'])
+        for changes in (dict(part='FPC-40PIN-F-0_5S'),dict(part='FPC-45PIN-F-0_3S'),dict(footprint='FPC-0_5-45PIN-B'),dict(part='FPC-45PIN-F')):
+            self.assertFalse(Engine(lib,history).check({**source,**changes}).candidates)
+        self.assertEqual(Engine(lib,history).check({**source,'part':history[0]['part']}).output['code'],'FPC45')
+        self.assertFalse(Engine([],history).check(source).candidates)
+        conflicting=lib+[dict(code='FPC45',description='FPC座-另一描述')]
+        self.assertFalse(Engine(conflicting,history).check(source).candidates)
+        multiple=history+[dict(history[0],code='OTHER')]
+        r=Engine(lib+[dict(lib[0],code='OTHER')],multiple).check(source)
+        self.assertEqual(r.output['code'],'NA');self.assertEqual(len(r.candidates),2)
+
+    def test_orcad_underscore_decimal_voltage(self):
+        for part,value in [('10uF_20%_02_6_3V',6.3),('4.7uF_20%_02_6_3V',6.3),('10uF_20%_02_25V',25),('6_3V',6.3),('3V',3),('6.3V',6.3),('1_8V',1.8),('2kv',2000),('300mv',.3)]:
+            self.assertEqual(scalar(part,'V'),value,part)
+        source=row(code='CAP',description='电容-0402-Y5V-10uF±20-6.3V',part='10uF_20%_02_6_3V',footprint='0402CH',refs='C1')
+        r=Engine([dict(code='CAP',description=source['description'])]).check(source)
+        self.assertEqual(r.output['code'],'CAP');self.assertEqual(r.status,'保留')
+        self.assertNotIn('耐压:',r.reason)
+
+
+    def test_export_sheet_tab_uses_pcb_name_and_preview_works(self):
+        from bom_web import preview_html
+        with tempfile.TemporaryDirectory() as tmp:
+            template=Path(tmp)/'template.xlsx';dest=Path(tmp)/'out.xlsx'
+            w=openpyxl.Workbook();w.active.title='OLD_PROJECT';w.active.append(['料号','描述','用量','位号','Part','封装']);w.save(template);w.close()
+            mapping=dict(code=1,description=2,quantity=3,refs=4,part=5,footprint=6)
+            records=[Result(row(),row(code='A',part='10uF/25V',refs='C1')),Result(row(),row(code='A',part='10uF',refs='C2')),Result(row(),row(code='A',part='10uF/6.3V',refs='C3'))]
+            export_file(dest,template,'OLD_PROJECT',1,mapping,records,product={'board':'NEW_PCB_V02'})
+            w=openpyxl.load_workbook(dest)
+            self.assertEqual(w.sheetnames,['NEW_PCB_V02','处理记录','过滤记录'])
+            self.assertEqual(w.worksheets[0]['E2'].value,'10uF/25V/10uF/10uF/6.3V');w.close()
+            self.assertIn('10uF/25V/10uF/10uF/6.3V',preview_html(dest,'NEW_PCB_V02',mapping,2))
+            for board in ('TOO_LONG_'+'X'*31,'A/B','处理记录'):
+                with self.assertRaises(ValueError):export_file(dest,template,'OLD_PROJECT',1,mapping,records,product={'board':board})
+    def test_merged_specs_use_compact_slash_preserve_parameter_slashes(self):
+        specs=['10uF/25V','10uF','10uF/6.3V','10uF']
+        results=[Result(row(),row(code='CAP',description='电容',part=v,footprint='SC0603',refs=f'C{i}',quantity=1)) for i,v in enumerate(specs,1)]
+        result=merged(results)[0]
+        self.assertEqual(result['part'],'10uF/25V/10uF/10uF/6.3V')
+        self.assertEqual(result['refs'],'C1,C2,C3,C4')
+        self.assertEqual(result['quantity'],4)
+        old=Result(row(),row(code='CAP',description='电容',part='10uF/25V | 10uF | 10uF/6.3V',refs='C5',quantity=1))
+        self.assertEqual(merged([old])[0]['part'],result['part'])
+        self.assertEqual(merged([Result(row(),row(part='10K/1%',refs='R1'))])[0]['part'],'10K/1%')
+        self.assertTrue(Engine([]).check(row(part='NC/10K / 20K/NC')).filter_auto)
+        self.assertFalse(Engine([]).check(row(part='NC/10K / 20K')).filter_auto)
+
     def test_explicit_rc_conflict_overrides_matching_code_description(self):
         lib=[dict(code='OLD0402',description='电阻-10K±1%-0402-1/16W'),dict(code='NEW0201',description='电阻-10K±1%-0201-1/20W')]
         source=row(code='OLD0402',description=lib[0]['description'],refs='R2,R13,R15',quantity=3,footprint='SR0201')
@@ -276,7 +363,7 @@ class Tests(unittest.TestCase):
             w=openpyxl.load_workbook(path);s=w.worksheets[0]
             self.assertEqual(s['D1'].value,'=D3');self.assertEqual(s['D3'].value,'NEW_BOARD_模组');self.assertEqual(s['B4'].value,'PCB')
             self.assertEqual(s['A5'].value,3);self.assertIn('D1:F1',list(map(str,s.merged_cells.ranges)))
-            self.assertEqual(w.sheetnames,['BOM','处理记录','过滤记录'])
+            self.assertEqual(w.sheetnames,['NEW_BOARD','处理记录','过滤记录'])
             self.assertEqual(sum(len(d['refs'].split(',')) for d in data),sum(len(str(r.output['refs']).split(',')) for r in results if not r.excluded))
             for i in range(5,5+n):
                 self.assertEqual(s.cell(i,5).data_type,'f')
