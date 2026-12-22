@@ -14,6 +14,25 @@ def row(**kw):
     d.update(kw);return d
 
 class Tests(unittest.TestCase):
+    def test_headerless_orcad_only_for_raw_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'raw.xlsx'
+            w=openpyxl.Workbook();s=w.active
+            s.append([1,None,'电池','示例',1,'BT1','3V','BAT'])
+            s.append([2,None,None,None,3,'TP1,5V,3.3V','NC','TPC'])
+            w.save(path)
+            required=('part','footprint','quantity','refs')
+            rows=read_table(path,required)
+            self.assertEqual([(d['_row'],d['refs'],d['part']) for d in rows],[(1,'BT1','3V'),(2,'TP1,5V,3.3V','NC')])
+            for other in [('code','description'),('code','part','footprint')]:
+                with self.assertRaises(ValueError):read_table(path,other)
+            s['E2']='R2';s['F2']=1;w.save(path)
+            with self.assertRaises(ValueError):read_table(path,required)
+            s['E2']=1;s['F2']='R2'
+            t=w.create_sheet('表头优先');t.append(['Reference','Quantity','PCB footprint','Value'])
+            t.append(['C9',1,'0402C','1uF']);w.save(path);w.close()
+            self.assertEqual(read_table(path,required)[0]['refs'],'C9')
+
     def test_export_removes_unused_template_rows_and_slash_spaces(self):
         from bom_tool import spec_variants
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,6 +156,20 @@ class Tests(unittest.TestCase):
                 self.assertEqual(r.part_status,'NC不装，跳过参数核对')
                 self.assertEqual(merged([r]),[])
 
+    def test_nc_mixed_testpoint_nets_and_bead(self):
+        e=Engine([])
+        for part,rr,fp in [('NC','TP1,GND1,TP2,TP3,TP4,5V,1.5V,3.3V,0.95V','TPC'),
+                           ('NC/300R100MHZ_02','B1','0603L'),
+                           ('nc / 300R100MHZ_02','B1','0603L'),
+                           ('ＮＣ／TestPAD','TP1，GND2，+1.8V1','TEST3')]:
+            source=row(part=part,refs=rr,footprint=fp,quantity=len(rr.split(',')))
+            result=e.check(source)
+            self.assertTrue(result.excluded and result.filter_auto and result.filter_confirmed,part)
+            self.assertEqual(merged([result]),[])
+            self.assertEqual(result.original,source)
+            self.assertFalse(e.check(source,auto_nc=False).filter_auto)
+        self.assertFalse(e.check(row(part='NC',refs='TP1,GND1,R2',footprint='TPC')).filter_auto)
+
     def test_nc_boundaries_and_mixed_rows_still_require_review(self):
         for part in ('NCV1117','NC7WZ14','SN74LVC1G08','NCP1117','NC123','XNC','NOFIT','DNP','DNI'):
             with self.subTest(part=part):
@@ -144,9 +177,50 @@ class Tests(unittest.TestCase):
                 self.assertFalse(r.filter_auto)
                 if part in ('NOFIT','DNP','DNI'):
                     self.assertTrue(r.excluded);self.assertFalse(r.filter_confirmed)
-        for source in (row(part='NC/10K | 10K'),row(part='10K/NC',refs='R1,TP2'),row(part='TP',refs='TP1',footprint='TPC'),row(part='HOLE',refs='H1',footprint='HOLE3'),row(part='MARK',refs='FID1',footprint='FID')):
+        for source in (row(part='NC/10K | 10K'),row(part='10K/NC',refs='R1,TP2'),row(part='TP',refs='TP1,R1',footprint='TPC'),row(part='HOLE',refs='H1,U1',footprint='HOLE3'),row(part='MARK',refs='FID1',footprint='FID')):
             r=Engine([]).check(source)
             self.assertTrue(r.excluded);self.assertFalse(r.filter_confirmed);self.assertFalse(r.filter_auto)
+
+    def test_automatic_testpoints_and_holes(self):
+        for rr,part,fp in [('5V,1.5V,3.3V,0.95V,+1.5V1,1.8V1,2.9V1,GND','3.3V','TPC'),
+                ('TP13,TP14','TestPAD','TEST3'),('H1,H2,H3,H4','HOLE2','hole40x30-c30x20'),
+                ('H5,H6','HOLE2','HOLE22CIR40'),('TP1','TP','TPC'),('H1','HOLE','HOLE3')]:
+            source=row(refs=rr,part=part,footprint=fp)
+            r=Engine([]).check(source)
+            self.assertTrue(r.excluded and r.filter_confirmed and r.filter_auto,rr)
+            self.assertEqual(merged([r]),[])
+            self.assertFalse(Engine([]).check(source,auto_nc=False).filter_auto)
+        for rr,part,fp in [('H1,U1','HOLE2','HOLE22CIR40'),('5V,R2','3.3V','TPC'),('TP1,R2','TestPAD','TEST3'),('H1','HEADER','HOLE3'),('U1','TPS5430','TPC')]:
+            self.assertFalse(Engine([]).check(row(refs=rr,part=part,footprint=fp)).filter_auto)
+
+    def test_empty_resistor_type(self):
+        for part,ref,old in [('1K','R45',None),('100K','R60',''),('0R','R79','0402R')]:
+            desc=f'电阻-{part}±5%-0201-1/20W'
+            e=Engine([dict(code='X',description=desc,type=None)])
+            r=e.check(row(refs=ref,part=part,footprint='0201R',type=old,code='X',description=desc))
+            self.assertEqual(r.output['type'],'贴片电阻')
+            e.select(r,'X')
+            self.assertEqual(merged([r])[0]['type'],'贴片电阻')
+            self.assertEqual(r.original['type'],old)
+
+    def test_short_power_chip(self):
+        for part,fp in [('TEST9130','SOT23-6'),('TEST3420','SOT23-5'),('TEST9320','SOT23-6')]:
+            d=dict(code='A',part=part+'-'+fp+'-2A',footprint=fp,description='芯片-'+part+'-'+fp+'-2A')
+            source=row(code='',refs='U7',part=part,footprint=fp,description=d['description'])
+            self.assertEqual(Engine([d]).check(source).output['code'],'A')
+            for change in (dict(part=part+'A'),dict(part=part[:-1]),dict(footprint='SOT23'),dict(description=d['description']+'B')):
+                self.assertEqual(Engine([d]).check({**source,**change}).output['code'],'NA')
+            self.assertEqual(Engine([d,dict(d,code='B')]).check(source).output['code'],'NA')
+
+    def test_r61_ambiguous_precision(self):
+        engine=Engine([row(code=str(t),description=f'电阻-1K±{t}%-0402',footprint='0402R') for t in (1,5)])
+        for fp in ('SR0402','R0402','0402R'):
+            r=engine.check(row(refs='R61',part='1K',description='R115',code='',footprint=fp))
+            self.assertEqual(len(r.candidates),2)
+            self.assertEqual(r.output['code'],'NA')
+            self.assertIn('已识别R0402',''.join(r.part_details))
+            self.assertIn('±1%、±5%',r.resolution)
+            self.assertEqual(engine.check(row(part='1K/1%',footprint=fp)).output['code'],'1')
 
     def test_restoring_nc_runs_normal_checks(self):
         source=row(code='',description='',refs='C21',part='NC/100nF',footprint='SR0402')
@@ -211,8 +285,8 @@ class Tests(unittest.TestCase):
     def test_identity_rule_keeps_real_conflicts_pending(self):
         desc='芯片-XM25QH256DXIQT-WSON8'
         r=Engine([dict(code='FLASH',description=desc)]).check(row(code='FLASH',refs='U3',part='GD25Q128ESIGR',footprint='WSON8',description=desc))
-        self.assertEqual(r.output['code'],'FLASH')
-        self.assertEqual(r.status,'待确认')
+        self.assertEqual(r.output['code'],'NA')
+        self.assertEqual(r.status,'未匹配')
         self.assertEqual(r.part_status,'参数冲突')
         self.assertIn('型号',r.reason)
         r=Engine([dict(code='OLD',description='电阻-10K±1%-0402')]).check(row(part='20K/1%'))
@@ -233,6 +307,21 @@ class Tests(unittest.TestCase):
         self.assertEqual(r.output['code'],'NA')
         self.assertEqual(r.library_status,'料号重复冲突')
 
+    def test_value_before_history_and_identity(self):
+        self.assertEqual(scalar('1000pF_10%_06_2KV','V'),2000)
+        self.assertEqual(scalar('电阻-OR±5%','R'),0)
+        self.assertEqual(scalar('电阻-O.25R±1%','R'),0.25)
+        for ref,part,fp,desc in [('U18','TEST2G1646E-BCK0','FBGA96','芯片-TEST4G1646E-BYMA'),
+                ('J5','FPC-12P_S_05P','SHD12','FPC座-10P-间距0.5mm'),
+                ('BT1','BT624X+3V','BA','电池-BT614X-3V'),
+                ('R129','200K_1%_02','0402R','电阻-200K±5%-0402')]:
+            source=row(refs=ref,part=part,footprint=fp,description=desc)
+            self.assertEqual(Engine([source],[source]).check(source).output['code'],'NA')
+        old=row(refs='Q4',part='SI2301DS',footprint='SOT23-3',description='P-MOS管-SI2301DS-SOT23')
+        new=dict(old,code='NEW',part='EX2035U-7',description='P-MOS管-EX2035U-7-SOT23')
+        source=dict(old,part=new['part'])
+        self.assertEqual(Engine([old,new],[source]).check(source).output['code'],'NEW')
+
     def test_history_matching(self):
         lib=[dict(code='A',description='电容-0402-10uF-6.3V'),dict(code='B',description='电容-0402-10uF-25V')]
         source=row(code='',description='',refs='C1',part='10uF',footprint='SC0402')
@@ -245,7 +334,7 @@ class Tests(unittest.TestCase):
         self.assertEqual(Engine(lib,history).check(source).output['code'],'A')
         source.update(code='',description='',part='10uF/25V')
         wrong=[dict(code='A',part='10uF/25V',footprint='SC0402')]
-        self.assertEqual(Engine(lib,wrong).check(source).output['code'],'NA')
+        self.assertEqual(Engine(lib,wrong).check(source).output['code'],'B')
     def test_missing_identity_columns_import(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'minimal.xlsx';w=openpyxl.Workbook();s=w.active

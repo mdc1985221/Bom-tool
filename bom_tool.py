@@ -70,6 +70,8 @@ def fpc_specs(v):
 def scalar(v, kind):
     import unicodedata
     s = unicodedata.normalize('NFKC',text(v)).lower().replace('µ','u').replace('μ','u').replace('ω','ohm')
+    if kind=='R':
+        s=re.sub(r'(?<![a-z0-9])o(?=(?:\.\d+)?r(?![a-z0-9]))','0',s)
     units = {'R':'rkm','C':'pnu'}
     factors = {'R': {'k':1e3,'m':1e6}, 'C': {'n':1e3,'u':1e6}}
     if kind in units:
@@ -78,7 +80,7 @@ def scalar(v, kind):
     if kind=='V':
         # ORCAD decimal voltage notation: ..._02_6_3V means 6.3 V.
         # Restrict the fractional part to one digit so ..._02_25V stays 25 V.
-        s=re.sub(r'(?<![a-z0-9.])(\d+)_([0-9])(?=\s*(?:kv|mv|v)(?![a-z0-9]))',r'\1.\2',s)
+        s=re.sub(r'(?<![a-z0-9.])((?!0\d)\d+)_([0-9])(?=\s*v(?![a-z0-9]))',r'\1.\2',s)
         m=re.search(r'(?<![a-z0-9.])(\d+(?:\.\d+)?)\s*(kv|mv|v)(?![a-z0-9])',s)
         return float(m[1])*{'kv':1000,'mv':.001,'v':1}[m[2]] if m else None
     u = {'R':r'kohm|mohm|ohm|r|k|m', 'C':r'uf|nf|pf|u|n|p', '%':'%'}[kind]
@@ -98,7 +100,75 @@ def kind_of(row):
     if rr and all(re.fullmatch(r'C\d+',r) for r in rr): return 'C'
     return ''
 
+def testpoint_refs(rr):
+    return bool(rr) and all(re.fullmatch(r'(?:GND\d*|[+-]?\d+(?:\.\d+)?V\d*|TPC?\d*)',r) for r in rr)
+
+def mechanical_filter(row):
+    """Only exclude whole rows supported by both footprint and all references."""
+    rr=refs(row.get('refs'))
+    if not rr:return ''
+    fp=norm(row.get('footprint'))
+    part=norm(row.get('part'))
+    if re.fullmatch(r'(?:tp|tpc|test|testpad|testpoint)\d*',fp):
+        if all(re.fullmatch(r'TP(?:C)?\d+',r) for r in rr) and re.fullmatch(r'(?:tp|tpc|test|testpad|testpoint)\d*',part):
+            return '测试点'
+        if fp=='tpc' and testpoint_refs(rr) and re.fullmatch(r'(?:gnd\d*|[+-]?\d+(?:\.\d+)?v\d*|tp|tpc|testpad)',part):
+            return '电源测试点'
+    if all(re.fullmatch(r'(?:H|MH|HOLE)\d+',r) for r in rr) and re.fullmatch(r'hole\d*',part) and re.fullmatch(r'hole\d+(?:x\d+)?(?:-c\d+x\d+|cir\d+)?',fp):
+        return '螺丝孔'
+    return ''
+
+def material_type(source, chosen):
+    """Use a real master type first. A resistor footprint is not a part type."""
+    master=text(chosen.get('type'))
+    original=text(source.get('type'))
+    def usable(value):
+        return norm(value) not in ('','na','n/a','-') and not resistor_footprint(value)
+    if usable(master):return master
+    if kind_of(source)=='R' and re.match(r'^(?:贴片)?电阻-',text(chosen.get('description'))) and resistor_footprint(source.get('footprint')) and package(source.get('footprint'))==package(chosen.get('description')):
+        return original if usable(original) and '电阻' in original else '贴片电阻'
+    return master or original
+
+def short_chip_match(row,d):
+    model=norm(row.get('part'))
+    fp=norm(row.get('footprint'))
+    return (re.fullmatch(r'[a-z]+\d{3,}[a-z0-9]*',model) and fp
+            and norm(d.get('footprint'))==fp
+            and norm(d.get('part')).startswith(model+'-'+fp+'-')
+            and norm(d.get('description')).startswith('芯片-'+model+'-'+fp+'-')
+            and norm(row.get('description'))==norm(d.get('description')))
+
+def source_conflicts(row,master):
+    """One conflict check for original codes, automatic matches and history."""
+    desc=text(master.get('description'))
+    fp=footprint_key(row.get('footprint'))
+    target=footprint_key(master.get('footprint'))
+    kind=kind_of(row)
+    if kind:
+        bad=compare(row,desc)[0]
+        if (kind=='R' and '电容' in desc) or (kind=='C' and '电阻' in desc):
+            bad.append('阻容类型冲突')
+        if package(fp) and package(target) and package(fp)!=package(target):
+            bad.append(f'总表封装不同：{target}')
+        return bad
+    bad=[]
+    part=norm(row.get('part'))
+    if fp and target and fp!=target and not (set((fp,target))=={'sot23','sot23-3'} and re.fullmatch(r'Q\d+',text(row.get('refs')).split(',')[0],re.I)):
+        bad.append(f'封装不同：{fp} / {target}')
+    model=re.match(r'^(?:芯片|三极管|[pn]-mos管|mos管|电池|光耦|tvs管|肖特基二极管|tvs保护管|esd保护器件|esd保护管)-([a-z0-9]+)',norm(desc))
+    if model and part and re.search(r'\d',model[1]):
+        tokens=re.findall('[a-z0-9]+',part)
+        if model[1] not in tokens:
+            bad.append(f'型号不同：{part} / {model[1]}')
+    if 'fpc' in part:
+        pins=lambda v:re.search(r'(?<!\d)(\d+)(?:pins?|p)(?![a-z0-9])',norm(v))
+        a,b=pins(part),pins(desc)
+        if a and b and a[1]!=b[1]:bad.append(f'FPC针数不同：{a[1]} / {b[1]}')
+    return bad
+
 def filter_reason(row):
+    mechanical=mechanical_filter(row)
+    if mechanical:return mechanical
     reasons=[]
     if re.search(r'(?<![A-Z0-9])(NC|DNP|DNI|NOFIT)(?![A-Z0-9])',text(row.get('part')).upper()): reasons.append('NC/DNP')
     if re.search(r'(?<![A-Z0-9])(TP|TPC|HOLE|MARK|FID|FIDUCIAL|MH)\d*(?![A-Z0-9])',text(row.get('footprint')).upper()): reasons.append('测试/孔/标记封装')
@@ -108,10 +178,13 @@ def filter_reason(row):
 def explicit_nc(row):
     """Only a standalone NC on every Part variant can auto-confirm exclusion."""
     import unicodedata
-    parts=spec_variants(unicodedata.normalize('NFKC',text(row.get('part'))).upper())
+    part=unicodedata.normalize('NFKC',text(row.get('part'))).upper()
+    # Spaces around a leading NC slash do not separate two part variants.
+    parts=spec_variants(re.sub(r'^NC\s*/\s*','NC/',part))
     if not parts:return False
     if not all(re.search(r'(?<![A-Z0-9])NC(?![A-Z0-9])',p) for p in parts):return False
     rr=refs(row.get('refs'))
+    if testpoint_refs(rr):return True
     markers=[bool(re.fullmatch(r'(TP|TPC|HOLE|MARK|FID|MH)\d*',r)) for r in rr]
     return not (any(markers) and not all(markers))
 
@@ -131,9 +204,28 @@ def compare(row, desc):
     a=package(row.get('footprint')); b=package(desc)
     if kind=='C' and resistor_footprint(row.get('footprint')):
         bad.append('封装类型冲突：电容位号使用了电阻封装')
-    if not a or not b: missing.append('封装未确认')
+    if not a: missing.append('封装未确认')
+    elif not b:
+        key=footprint_key(row.get('footprint')).upper() if kind=='R' and resistor_footprint(row.get('footprint')) else a
+        missing.append(f'已识别{key}，描述缺少封装')
     elif a!=b: bad.append(f'封装: {a} / {b}')
     return bad,missing
+
+ORCAD_COLUMNS=('item','code','type','description','quantity','refs','part','footprint')
+
+def headerless_orcad(sheet):
+    """Accept only the fixed eight-column Capture layout, including row one."""
+    rows=[]
+    for n,values in enumerate(sheet.values,1):
+        if not any(map(text,values)):continue
+        if len(values)<8 or any(map(text,values[8:])):return []
+        d=dict(zip(ORCAD_COLUMNS,values))
+        if not all(text(d[k]) for k in ('refs','part','footprint')):return []
+        if not all(re.fullmatch(r'[1-9]\d*(?:\.0+)?',text(d[k])) for k in ('item','quantity')):return []
+        rr=refs(d['refs'])
+        if not rr or not all(re.fullmatch(r'(?:[A-Z][A-Z0-9_.-]*\d[A-Z0-9_.-]*|\d+(?:\.\d+)?V)',ref) for ref in rr):return []
+        rows.append(dict(d,_row=n,_sheet=sheet.title,_headerless=True))
+    return rows
 
 def read_table(path, required):
     w=openpyxl.load_workbook(path,read_only=True,data_only=True)
@@ -160,6 +252,11 @@ def read_table(path, required):
                         d['_row']=n;d['_sheet']=s.title
                         out.append(d)
                     return out
+        if set(required)=={'part','footprint','quantity','refs'}:
+            matches=[rows for sheet in w if (rows:=headerless_orcad(sheet))]
+            if len(matches)==1:return matches[0]
+            if matches:raise ValueError('多个工作表符合无表头格式，请只保留要导入的工作表或补上表头。')
+            raise ValueError('找不到必要表头。无表头时请按 8 列排列：Item、Part number、Part Type、Description、Quantity、Reference、Value、PCB footprint。请检查序号、用量、位号、值和封装。')
         raise ValueError('找不到必要表头：'+','.join(LABELS[k] for k in required))
     finally: w.close()
 
@@ -187,7 +284,10 @@ class Result:
     selected_part_details: list = field(default_factory=list)
 
 class Engine:
-    def __init__(self, library, history=None):
+    def __init__(self, library, history=None, manual=None):
+        self.manual=defaultdict(list)
+        for record in manual or []:
+            self.manual[norm(record[0]),footprint_key(record[1])].append(record)
         self.library=library;self.codes=defaultdict(list);self.rc=defaultdict(list)
         self.history=defaultdict(set)
         self.fpc_history=defaultdict(set)
@@ -223,8 +323,9 @@ class Engine:
                 raise ValueError('料号不存在或总表同料号描述有冲突')
             chosen=matches[0]
             result.output.update(code=chosen['code'],description=chosen['description'])
-            if chosen.get('type'):result.output['type']=chosen['type']
-            bad,missing=compare(result.original,chosen['description'])
+            result.output['type']=material_type(result.original,chosen)
+            bad=source_conflicts(result.original,chosen)
+            missing=compare(result.original,chosen['description'])[1]
             result.selected_part_status='参数冲突' if bad else '无法完整核对' if missing else '可检查参数一致'
             result.selected_part_details=bad+missing
             result.status='人工确认'
@@ -267,13 +368,14 @@ class Engine:
     def check(self,row,auto_nc=True):
         out=copy.deepcopy(row); reason=filter_reason(row)
         res=Result(copy.deepcopy(row),out,bool(reason),reason)
-        if auto_nc and explicit_nc(row):
+        auto_reason='NC不装' if explicit_nc(row) else mechanical_filter(row)
+        if auto_nc and auto_reason:
             res.excluded=True;res.filter_confirmed=True;res.filter_auto=True
-            res.filter='Part明确标记NC（不装），规则自动确认过滤'
+            res.filter=auto_reason+'，规则自动确认过滤'
             res.status='自动过滤'
-            res.library_status='NC不装，不参与核对'
-            res.part_status=res.standard_part_status='NC不装，跳过参数核对'
-            res.resolution='独立NC标记自动过滤，无需重复确认；可剔除过滤恢复'
+            res.library_status=auto_reason+'，不参与核对'
+            res.part_status=res.standard_part_status=auto_reason+'，跳过参数核对'
+            res.resolution=auto_reason+'自动过滤，无需重复确认；可剔除过滤恢复'
             res.reason='不参与生产BOM合并，保留原始值及过滤记录'
             return res
         known=self.codes.get(norm(row.get('code')),[])
@@ -296,16 +398,18 @@ class Engine:
         elif not known:audit.append('原料号未收录')
         elif norm(row.get('description')) not in descs:audit.append('原料号与描述不一致')
         kind=kind_of(row)
-        # Missing a non-RC parser is not a material conflict. Still surface a
-        # semiconductor model that explicitly contradicts the standard text.
-        identity_model_conflict=False
-        if not kind and len(descs)==1 and known:
-            declared=re.match(r'^(?:芯片|三极管|P-MOS管|N-MOS管|MOS管)-([A-Za-z0-9]+)',text(known[0].get('description')))
-            compact_part=re.sub(r'[^a-z0-9]','',norm(row.get('part')))
-            if declared and compact_part:
-                compact_model=re.sub(r'[^a-z0-9]','',norm(declared[1]))
-                identity_model_conflict=not (compact_part in compact_model or compact_model in compact_part)
+        def conflicts(d):
+            return source_conflicts(row,d)
+        prior_conflicts=conflicts(known[0]) if len(descs)==1 and known else []
+        if prior_conflicts:
+            res.standard_part_status='参数冲突'
+            res.standard_part_details=prior_conflicts
+            audit.extend(prior_conflicts)
+            if not kind:
+                res.part_status='参数冲突'
+                res.part_details=prior_conflicts
         candidates=[]
+        short_codes=set()
         if kind:
             value=scalar(row.get('part'),kind);p=package(row.get('footprint'))
             if value is not None and p:
@@ -315,75 +419,91 @@ class Engine:
                     if not bad and not missing and len({norm(x.get('description')) for x in self.codes[norm(d.get('code'))]})==1:
                         candidates.append(d)
         else:
-            # Only exact model token plus exact full footprint can resolve non-RC.
+            part=norm(row.get('part'))
+            fp=footprint_key(row.get('footprint'))
             for d in self.library:
-                if norm(row.get('part')) and norm(row.get('part'))==norm(d.get('part')) and norm(row.get('footprint')) and footprint_key(row.get('footprint'))==footprint_key(d.get('footprint')):
-                    model=re.sub(r'[^a-z0-9]','',norm(row.get('part')))
-                    descmodel=re.sub(r'[^a-z0-9]','',norm(d.get('description')))
-                    # Exact master Part+footprint is usable without a verbose
-                    # model in the description (connectors often list specs).
-                    # Explicit semiconductor model contradictions still reject it.
-                    declared=re.match(r'^(?:芯片|三极管|P-MOS管|N-MOS管|MOS管)-([A-Za-z0-9]+)',text(d.get('description')))
-                    if not model:continue
-                    if declared:
-                        declared_model=re.sub(r'[^a-z0-9]','',norm(declared[1]))
-                        if model not in declared_model and declared_model not in model:continue
-                    if len({norm(x.get('description')) for x in self.codes[norm(d.get('code'))]})==1:candidates.append(d)
+                exact=part and fp and part==norm(d.get('part')) and fp==footprint_key(d.get('footprint'))
+                if not exact and not short_chip_match(row,d):continue
+                code=norm(d.get('code'))
+                if code not in self.codes or len({norm(x.get('description')) for x in self.codes[code]})!=1:continue
+                if not text(d.get('description')) or conflicts(d):continue
+                if not exact:short_codes.add(code)
+                candidates.append(d)
+        candidates=[d for d in candidates if not conflicts(d)]
         unique={norm(d.get('code')):d for d in candidates}
         res.candidates=list(unique.values())
         current=unique.get(norm(row.get('code')))
         chosen=current or (res.candidates[0] if len(res.candidates)==1 else None)
         retained_unverified=False
-        if kind and len(descs)==1 and known and next(iter(descs)):
-            old_bad,old_missing=compare(row,known[0].get('description'))
-            if not old_bad:
-                # Prefer a valid imported code even when optional evidence is
-                # incomplete; do not switch to a different candidate for it.
-                chosen=known[0]
-                current=chosen
-                retained_unverified=bool(old_missing)
-        # An unsupported non-RC comparison is not evidence that a known code
-        # is wrong. Keep its identity for review, rather than destroying it.
-        if not kind and not chosen and len(descs)==1 and known and next(iter(descs)):
-            standard=known[0]
-            model=re.match(r'^(?:芯片|三极管|P-MOS管|N-MOS管|MOS管)-([A-Za-z0-9]+)',text(standard.get('description')))
-            compact=lambda v:re.sub(r'[^a-z0-9]','',norm(v))
-            explicit_conflict=bool(model and compact(row.get('part')) and
-                not (compact(row.get('part')) in compact(model[1]) or compact(model[1]) in compact(row.get('part'))))
-            if not explicit_conflict:
-                chosen=standard;retained_unverified=True
-            else:audit.append('型号与总表描述明确不一致，不能保留原料号')
         identity_text_matches=bool(len(descs)==1 and known and next(iter(descs)) and norm(row.get('description')) in descs)
-        # Part + PCB footprint are authoritative for explicit RC specifications.
-        # Agreement between a wrong code and its own description cannot override
-        # a known package/value/tolerance/voltage contradiction.
-        rc_identity_conflicts=compare(row,known[0].get('description'))[0] if kind and identity_text_matches else []
-        original_identity_matches=identity_text_matches and not rc_identity_conflicts
-        if rc_identity_conflicts:
-            res.library_status='描述一致，但Part/封装冲突，原料号不适用'
-            audit.append('原料号描述虽一致，但与Part/封装存在明确冲突，不保留该料号')
-        if original_identity_matches:
-            chosen=known[0];current=chosen;retained_unverified=False
+        original_identity_matches=False
+        if prior_conflicts:
+            res.library_status=('描述一致，但' if identity_text_matches else '')+'Value/封装冲突，原料号不适用'
+            audit.append('原料号与Value/封装存在明确冲突，不保留该料号')
+        elif len(descs)==1 and known and next(iter(descs)):
+            # Only use an incomplete original when no stronger match exists.
+            if current or not unique or (kind and compare(row,known[0].get('description'))[1]):
+                chosen=current=known[0]
+                original_identity_matches=identity_text_matches
+                retained_unverified=bool(compare(row,chosen.get('description'))[1]) if kind else not (original_identity_matches or unique)
         history_codes=self.history.get((norm(row.get('part')),footprint_key(row.get('footprint'))),set())
         history_used=False
-        if not original_identity_matches and not current and history_codes:
-            history_items=[d for code in history_codes for d in self.codes.get(code,[]) if len({norm(x.get('description')) for x in self.codes[code]})==1]
-            for d in history_items:
-                if norm(d['code']) not in {norm(x['code']) for x in res.candidates}:res.candidates.append(d)
-            if len(history_codes)==1 and history_items:
-                h=history_items[0]
-                bad,missing=compare(row,h.get('description'))
-                if not kind or not bad:
-                    chosen=h;history_used=True
+        if not current and history_codes and norm(row.get('part')) and norm(row.get('footprint')):
+            valid={}
+            for code in sorted(history_codes):
+                items=self.codes.get(code,[])
+                if not items or not text(items[0].get('description')) or len({norm(d.get('description')) for d in items})!=1:continue
+                d=items[0]
+                problems=conflicts(d)
+                if problems:
+                    audit.append(f"历史料号{d['code']}已排除："+'，'.join(problems))
+                    continue
+                if kind and compare(row,d['description'])[1]:continue
+                if unique and code not in unique:continue
+                valid[code]=d
+            if not unique:res.candidates=list(valid.values())
+            if len(valid)==1 and (not unique or len(unique)>1):
+                chosen=next(iter(valid.values()));history_used=True
+        if kind and not chosen and not res.candidates:
+            for v,d in self.rc.get((kind,package(row.get('footprint'))),[]):
+                if value is not None and same(value,v):
+                    bad=conflicts(d)
+                    if bad:audit.append(f"排除{d['code']}："+'，'.join(bad))
+        learned=self.manual.get((norm(row.get('part')),footprint_key(row.get('footprint'))))
+        manual_note=''
+        if learned:
+            from manual_learning import policy, AUTO, ALIAS
+            options={}
+            reusable=set()
+            for record in learned:
+                code=norm(record[2])
+                items=self.codes.get(code,[])
+                if not items or len({norm(d.get('description')) for d in items})!=1:continue
+                d=items[0]
+                options[code]=d
+                if tuple(map(norm,record[3:6]))!=tuple(norm(d.get(k)) for k in ('description','part','footprint')):continue
+                mode=policy(row,d,record[6]==ALIAS)
+                if mode in (AUTO,ALIAS) and mode==record[6]:reusable.add(code)
+            if options:
+                for d in res.candidates:options.setdefault(norm(d['code']),d)
+                res.candidates=list(options.values())
+                codes={norm(r[2]) for r in learned}
+                if len(codes)==1 and codes==reusable and (not chosen or norm(chosen['code']) in codes):
+                    chosen=options[next(iter(codes))]
+                    retained_unverified=False
+                    manual_note='命中总表「手动匹配」，已复核 Value、封装及标准描述'
                 else:
-                    chosen=None;audit.append('历史记录与当前总表参数冲突，不自动采用')
-            else:
-                chosen=None;audit.append('历史匹配冲突或历史料号已失效，不自动采用')
+                    manual_note='总表有手动选料记录，存在差异或多个料号，请复核'
+                    chosen=None
+                audit.append(manual_note)
         if chosen:
             out['code']=text(chosen.get('code'));out['description']=text(chosen.get('description'))
-            if chosen.get('type'):out['type']=chosen['type']
+            out['type']=material_type(row,chosen)
             res.status='保留' if norm(out['code'])==norm(row.get('code')) and norm(out['description'])==norm(row.get('description')) else '已修正'
             res.resolution='原料号符合Part与封装，采用总表标准描述' if current else '按Part与封装检索总表，唯一匹配后更换料号和描述'
+            if norm(out['code']) in short_codes:
+                res.resolution='芯片短型号、完整封装及原描述与总表唯一相符，补全料号'
+                audit.append(res.resolution)
             if retained_unverified:
                 res.status='待确认'
                 res.resolution='原料号在总表有效且未发现明确冲突，保留料号并采用标准描述；部分参数未验证，不代表完整匹配成功'
@@ -392,15 +512,10 @@ class Engine:
                 out['code']=row['code']
             if original_identity_matches:
                 res.library_status='原料号核对通过（描述一致）'
-                res.resolution='BOM原料号与总表描述一致，保留原料号；Part/封装差异仅提示，不自动换料或填NA'
-                if original_bad or identity_model_conflict:
+                res.resolution='Value、封装无已知冲突，原料号与总表描述一致，保留原料号'
+                if original_bad:
                     res.status='待确认'
                     audit.append('原料号核对通过；参数差异单独提示，未改动原料号')
-                    if identity_model_conflict:
-                        detail='Part型号与总表描述明确不一致，保留原料号并提示核对'
-                        res.part_status=res.standard_part_status='参数冲突'
-                        res.part_details=[detail];res.standard_part_details=[detail]
-                        audit.append(detail)
                 elif not kind:
                     res.part_status=res.standard_part_status='按原料号规则通过'
                     detail='原料号与唯一标准描述一致，自动保留；非阻容规格未逐项解析，无需重复确认'
@@ -431,11 +546,20 @@ class Engine:
             if not text(out.get('type')):out['type']='NA'
             res.status='待确认' if res.candidates else '未匹配'
             res.resolution=f'总表有{len(res.candidates)}个候选，无法唯一确定，料号与描述填NA' if res.candidates else '总表未找到可靠匹配，料号与描述填NA'
+            if not res.candidates:
+                rejected=[msg for msg in audit if msg.startswith(('排除','历史料号'))]
+                if rejected:res.resolution+='；'+rejected[0]
+            if kind=='R' and len(res.candidates)>1 and scalar(row.get('part'),'%') is None:
+                tolerances={scalar(d.get('description'),'%') for d in res.candidates}
+                if None not in tolerances and len(tolerances)>1:
+                    options='、'.join(f'±{v:g}%' for v in sorted(tolerances))
+                    res.resolution=f'阻值和封装匹配，Part未写精度（{options}），请选料。'+res.resolution
             if suggested and res.candidates:
                 res.resolution='历史FPC针数、间距及完整封装一致，Part写法不同；已推荐候选，请确认翻盖/接触方向后选料'
             audit.append(f'匹配到{len(res.candidates)}个候选；未自动选料' if res.candidates else '无可靠匹配，料号和描述填写NA')
+        if manual_note:res.resolution=manual_note
         bad,missing=compare(row,row.get('description'))
-        audit+=bad+([] if original_identity_matches and not kind and not identity_model_conflict else missing)
+        audit+=bad+([] if original_identity_matches and not kind else missing)
         if kind:audit.append('仅校验主值/封装及Part明确给出的精度、耐压；功率/介质未验证')
         res.reason='；'.join(audit)
         return res
@@ -562,3 +686,4 @@ def export_file(path,template,sheet,header,mapping,results,start=None,product=No
     w.calculation=CalcProperties(calcId=0,fullCalcOnLoad=True,forceFullCalc=True,calcMode='auto')
     w.save(path);w.close()
     return len(data)
+

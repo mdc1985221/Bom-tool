@@ -10,6 +10,8 @@ import webbrowser
 import shutil
 import history_store
 import library_store
+import manual_learning
+import copy
 import export_saver
 from datetime import datetime
 from pathlib import Path
@@ -103,6 +105,30 @@ def import_confirmed_history(rows, filename, master_rows=None):
         name=preferences().get('library',{}).get('name',BUILTIN_NAMES['library']+'（内置）')
         return {**history_store.info(CONFIG_DIR),'event':event,'library':{'name':name,'count':len(STATE['library'])}}
 
+
+def manual_choice(i, args):
+    with HISTORY_IMPORT_LOCK:
+        result=copy.deepcopy(STATE['results'][i])
+        engine=STATE['engine']
+        engine.select(result,str(args['code']))
+        message=''
+        if args.get('learn') and not result.excluded and norm(result.output['code']) not in ('','na','n/a'):
+            source=Path(STATE['paths']['library'])
+            active=preferences().get('library',{}).get('file')
+            if source.name!=(active or 'library.xlsx') or engine.library is not STATE['library']:
+                raise ValueError('当前总表有变动，请重新加载后分析，或取消勾选学习')
+            master=engine.codes[norm(result.output['code'])][0]
+            with TemporaryDirectory(dir=TMP.name) as folder:
+                stage=Path(folder)/'learn.xlsx'
+                message=manual_learning.save(source,stage,result.original,master,args.get('alias') is True,STATE.get('bom_name',''))
+                if stage.exists():
+                    if read_table(stage,('code','description'))!=STATE['library']:
+                        raise ValueError('总表校验失败，未保存。可取消勾选学习后选料')
+                    manual_learning.read(stage)
+                    STATE['paths']['library']=remember('library',stage,'BOM标准物料总表_手动学习.xlsx')
+            result.reason+='；'+message
+        STATE['results'][i]=result
+        return {**snapshot(),'learning':message}
 
 def public_result(r,i):
     return {'id':i,'original':r.original,'output':r.output,'excluded':r.excluded,'filter_confirmed':r.filter_confirmed,'filter_auto':r.filter_auto,'filter':r.filter,'status':r.status,'reason':r.reason,
@@ -213,11 +239,12 @@ class Handler(BaseHTTPRequestHandler):
                 if kind=='library':STATE['library']=rows
                 else:STATE['bom']=rows
                 if kind=='bom':STATE['bom_name']=Path(args['name']).stem
-                self.send({'count':len(rows)});return
+                self.send({'count':len(rows),'headerless':bool(rows[0].get('_headerless'))});return
             if self.path=='/analyze':
                 if not STATE.get('library') or not STATE.get('bom'):raise ValueError('请先导入总表和ORCAD原始BOM')
                 history=history_store.load(CONFIG_DIR)['records']
-                STATE['engine']=Engine(STATE['library'],history);STATE['results']=STATE['engine'].process(STATE['bom']);self.send(snapshot());return
+                manual=manual_learning.read(STATE['paths']['library'])
+                STATE['engine']=Engine(STATE['library'],history,manual);STATE['results']=STATE['engine'].process(STATE['bom']);self.send(snapshot());return
             if self.path=='/search-library':
                 if not STATE.get('library'):raise ValueError('请先加载总表')
                 engine=Engine(STATE['library'])
@@ -248,7 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                         STATE['results'][int(args['id'])]=restored
                     else:r.excluded=not r.excluded;r.filter_confirmed=False
                 elif args['action']=='choose':
-                    STATE['engine'].select(r,str(args['code']))
+                    self.send(manual_choice(int(args['id']),args));return
                 self.send(snapshot());return
             if self.path=='/export':
                 if not STATE['results']:raise ValueError('请先完成分析')
